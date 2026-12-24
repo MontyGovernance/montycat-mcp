@@ -215,6 +215,25 @@ def _is_client_error(result: Any) -> bool:
     return isinstance(result, str) and result.startswith("Error:")
 
 
+_ENGINE_CALL_FAILED = "Montycat engine call failed"
+
+
+def _watch_ended(reason: str) -> dict:
+    """Why the lease check closed a watch. An unreachable engine closes it too,
+    and calling that a revocation sends people looking at permissions."""
+    reason = reason.rstrip(".")
+    if reason.startswith(_ENGINE_CALL_FAILED):
+        return _failure(
+            f"The live watch ended because the engine did not answer. {reason}. "
+            "Buffered changes were purged: once it is back, call again without "
+            "since_seq, then re-read the memories."
+        )
+    return _failure(
+        f"Memory watch access was revoked or could not be revalidated: {reason}. "
+        "Buffered changes were purged."
+    )
+
+
 async def _call(awaitable: Any) -> Any:
     """Await a client call and normalise its failure modes.
 
@@ -235,7 +254,7 @@ async def _call(awaitable: Any) -> Any:
     if _is_client_error(result):
         detail = result[len("Error:"):].strip()
         return _failure(
-            f"Montycat engine call failed: {detail}. Check the engine is running "
+            f"{_ENGINE_CALL_FAILED}: {detail}. Check the engine is running "
             f"and reachable at the configured MONTYCAT_URI / host and port."
         )
     return result
@@ -1693,10 +1712,7 @@ async def montycat_await_memory_change(
     if watch.revoked_error is not None:
         reason = watch.revoked_error
         await watch_registry.stop(name)
-        return _failure(
-            f"Memory watch access was revoked or could not be revalidated: {reason}. "
-            "Buffered changes were purged."
-        )
+        return _watch_ended(reason)
 
     # A subscription that never connected would otherwise wait out the full
     # timeout and report `timed_out: true` — indistinguishable from "nothing
@@ -1724,9 +1740,14 @@ async def montycat_await_memory_change(
     if watch.revoked_error is not None:
         reason = watch.revoked_error
         await watch_registry.stop(name)
+        return _watch_ended(reason)
+    # `stop()` clears `established`, so this is a dropped connection only.
+    if not changes and watch.established and not watch.running:
+        problem = watch.failure()
+        await watch_registry.stop(name)
         return _failure(
-            f"Memory watch access was revoked or could not be revalidated: {reason}. "
-            "Buffered changes were purged."
+            f"The live watch ended: {problem}. Changes may have been missed: "
+            "call again without since_seq, then re-read the memories."
         )
     await watch_registry.reap_idle()
 

@@ -303,3 +303,93 @@ async def test_registry_does_not_restart_a_revoked_watch():
     assert same is watch
     assert Keyspace.starts == 1
     await registry.stop_all()
+
+
+class _DroppingKeyspace:
+    """Confirms the subscription, then ends it the way the client reports a
+    connection closed by the engine: the task returns an "Error: ..." string."""
+
+    drop: asyncio.Event
+
+    @classmethod
+    async def subscribe(cls, callback, subscription_port=None):
+        del subscription_port
+        cls.drop = asyncio.Event()
+
+        async def reader():
+            callback({"status": True, "message": "Subscription started"})
+            await cls.drop.wait()
+            return "Error: subscription connection closed by the server"
+
+        return asyncio.create_task(reader()), asyncio.Event()
+
+
+@pytest.mark.asyncio
+async def test_lost_connection_wakes_a_waiting_caller():
+    watch = MemoryWatch("live")
+    await watch.start(_DroppingKeyspace)
+    assert await watch.ensure_established() is None
+    waiter = asyncio.create_task(watch.wait(since_seq=None, timeout=30))
+    await asyncio.sleep(0)
+
+    _DroppingKeyspace.drop.set()
+
+    assert await asyncio.wait_for(waiter, timeout=1) == []
+    assert "closed by the server" in watch.failure()
+    await watch.stop()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_between_calls_is_not_reported_as_live():
+    watch = MemoryWatch("live")
+    await watch.start(_DroppingKeyspace)
+    assert await watch.ensure_established() is None
+    _DroppingKeyspace.drop.set()
+    await asyncio.sleep(0.01)
+
+    assert "closed by the server" in (await watch.ensure_established() or "")
+    await watch.stop()
+
+
+@pytest.mark.asyncio
+async def test_tool_reports_a_lost_connection_instead_of_a_timeout(monkeypatch):
+    from montycat_mcp import server
+    from montycat_mcp.watch import WatchRegistry
+
+    async def bind(name):
+        return _DroppingKeyspace
+
+    async def allowed(name):
+        return None
+
+    registry = WatchRegistry()
+    monkeypatch.setattr(server, "watch_registry", registry)
+    monkeypatch.setattr(server, "_bind", bind)
+    monkeypatch.setattr(server, "_authorize_watch", allowed)
+
+    call = asyncio.create_task(
+        server.montycat_await_memory_change(keyspace="live", timeout_sec=30)
+    )
+    await asyncio.sleep(0.2)
+    _DroppingKeyspace.drop.set()
+    result = await asyncio.wait_for(call, timeout=2)
+
+    assert result["status"] is False
+    assert "closed by the server" in result["error"]
+    assert "without since_seq" in result["error"]
+    assert registry.get("live") is None  # the next call starts a fresh one
+
+
+@pytest.mark.asyncio
+async def test_unreachable_engine_is_not_called_a_revocation():
+    from montycat_mcp import server
+
+    async def refused():
+        return "Error: [Errno 61] Connect call failed"
+
+    unreachable = server._watch_ended((await server._call(refused()))["error"])
+    assert "revoked" not in unreachable["error"]
+    assert "Connect call failed" in unreachable["error"]
+
+    denied = server._watch_ended("read authority no longer includes keyspace 'x'")
+    assert "access was revoked" in denied["error"]

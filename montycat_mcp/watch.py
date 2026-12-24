@@ -128,16 +128,19 @@ class MemoryWatch:
         record = {"seq": self.seq, **change}
         self.changes.append(record)
 
-        for waiter in self.waiters:
-            if not waiter.done():
-                waiter.set_result(None)
-        self.waiters.clear()
+        self._wake_waiters()
 
         if self.on_change is not None:
             try:
                 self.on_change(self, record)
             except Exception:
                 pass  # a broken notifier must not kill the subscription
+
+    def _wake_waiters(self) -> None:
+        for waiter in self.waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self.waiters.clear()
 
     async def start(
         self,
@@ -152,6 +155,9 @@ class MemoryWatch:
         self._task, self._stop = await keyspace_cls.subscribe(
             callback=self._handle_frame, subscription_port=port
         )
+        # A dropped connection ends the task; wake waiters so they learn about
+        # it now instead of sitting out their timeout.
+        self._task.add_done_callback(lambda _task: self._wake_waiters())
         if authorize is not None:
             self._auth_task = asyncio.create_task(self._authorization_loop())
 
@@ -192,10 +198,7 @@ class MemoryWatch:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        for waiter in self.waiters:
-            if not waiter.done():
-                waiter.set_result(None)
-        self.waiters.clear()
+        self._wake_waiters()
 
     async def stop(self) -> None:
         """Release the engine subscription. Not optional — see module docstring:
@@ -221,10 +224,7 @@ class MemoryWatch:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        for waiter in self.waiters:
-            if not waiter.done():
-                waiter.set_result(None)
-        self.waiters.clear()
+        self._wake_waiters()
 
     @property
     def running(self) -> bool:
@@ -265,10 +265,12 @@ class MemoryWatch:
         """
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            if self.established:
-                return None
+            # Checked first: a subscription that was live and then dropped is
+            # still marked established.
             if self._task is not None and self._task.done():
                 return self.failure()
+            if self.established:
+                return None
             await asyncio.sleep(0.05)
         return None if self.running else self.failure()
 

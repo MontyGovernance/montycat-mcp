@@ -2,6 +2,22 @@
 
 All notable changes to Montycat MCP are documented here.
 
+## 1.1.7 — 2026-12-23
+
+### Fixed
+
+- `montycat_await_memory_change` reports a lost connection right away. When the
+  engine closed a live watch, a waiting call could sit out its whole timeout and
+  answer `timed_out: true`, as if nothing had changed; so could every later call
+  if the connection dropped between calls.
+- An engine that cannot be reached is no longer described as revoked access.
+
+### Changed
+
+- Require Montycat Python 1.2.10. Values with an empty or whitespace-only field
+  name are refused with a clear message before anything is sent, and a
+  subscription closed by the engine says so.
+
 ## 1.1.6 — 2026-10-02
 
 ### Added
